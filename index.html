@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Lista de la compra</title>
+  <meta name="description" content="Lista de la compra con calendario, favoritos, listas personalizadas y comparador de precios.">
+  <meta name="theme-color" content="#0e1014">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Compra">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="title">Calendario</h1>
+    <button id="topAction" class="top-btn" type="button" hidden></button>
+  </header>
+
+  <main id="view"></main>
+
+  <nav class="tabbar">
+    <button class="tab" type="button" data-action="tab" data-tab="calendar"><span class="ico">📅</span>Calendario</button>
+    <button class="tab" type="button" data-action="tab" data-tab="products"><span class="ico">⭐</span>Productos</button>
+    <button class="tab" type="button" data-action="tab" data-tab="lists"><span class="ico">📝</span>Listas</button>
+    <button class="tab" type="button" data-action="tab" data-tab="settings"><span class="ico">⚙️</span>Ajustes</button>
+  </nav>
+
+  <div id="sheet" class="sheet">
+    <div class="sheet-backdrop" data-action="close-all"></div>
+    <div id="sheetPanel" class="sheet-panel"></div>
+  </div>
+
+  <div id="shop" class="shop"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <noscript><p style="padding:20px">Esta app necesita JavaScript activado.</p></noscript>
+  <script src="app.js"></script>
+</body>
+</html>
