@@ -1,4 +1,4 @@
-const CACHE = 'lista-compra-v1';
+const CACHE = 'lista-compra-v2';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (e) => {
@@ -14,10 +14,27 @@ self.addEventListener('activate', (e) => {
   );
 });
 
-// Red primero (siempre la última versión) y caché si no hay conexión.
+// Librería de Firebase: caché primero (las versiones nunca cambian).
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  if (url.origin === 'https://www.gstatic.com' && url.pathname.indexOf('/firebasejs/') === 0) {
+    e.respondWith(
+      caches.match(req).then((cached) => cached || fetch(req).then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy));
+        }
+        return res;
+      }))
+    );
+    return;
+  }
+
+  // Archivos de la app: red primero (siempre la última versión) y caché si no hay conexión.
+  if (url.origin !== location.origin) return;
   e.respondWith(
     fetch(req)
       .then((res) => {

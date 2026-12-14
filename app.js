@@ -123,6 +123,7 @@ const ui = {
   shop: null,
   lastSuper: '',
   pendingImport: null,
+  pendingInvite: null,
 };
 
 /* ==================== Consultas ==================== */
@@ -294,6 +295,7 @@ function renderView() {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
   $('#title').textContent = TITLES[ui.tab];
   const top = { calendar: ['Hoy', 'today'], products: ['+ Nuevo', 'new-product'], lists: ['+ Nueva', 'new-list'] }[ui.tab];
+  renderSyncDot();
   const btn = $('#topAction');
   btn.hidden = !top;
   if (top) { btn.textContent = top[0]; btn.dataset.action = top[1]; }
@@ -398,6 +400,7 @@ function renderLists() {
 
 function renderSettings() {
   $('#view').innerHTML = `
+    ${syncSectionHTML()}
     <h3 class="section">🏪 Supermercados</h3>
     <div class="card rows">${state.supermarkets.map((s) => `
       <div class="row">
@@ -559,6 +562,17 @@ const SHEETS = {
         </div>
         <button class="btn primary block" type="submit">Guardar</button>
       </form>`;
+  },
+
+  joinChoice() {
+    const inv = ui.pendingInvite;
+    if (!inv) return null;
+    return `<h2>Unirte a un hogar compartido</h2>
+      <p class="sub">A partir de ahora verás las mismas listas y productos que el resto del hogar, y lo que cambies les aparecerá al momento.</p>
+      <button class="btn primary block" data-action="join-merge">Unirme y añadir mis datos actuales</button>
+      <button class="btn block" data-action="join-clean">Unirme usando solo los datos del hogar</button>
+      <p class="sub">Con la segunda opción, las listas que tengas ahora en este móvil se sustituyen por las del hogar.</p>
+      <button class="btn ghost block" data-action="close-all">Cancelar</button>`;
   },
 
   importChoice() {
@@ -796,7 +810,7 @@ function toast(msg) {
 
 /* ==================== Ciclo de render ==================== */
 function refresh() { renderView(); renderSheet(); renderShop(); }
-function commit() { save(); refresh(); }
+function commit() { save(); pushSync(); refresh(); }
 
 /* ==================== Acciones ==================== */
 const actions = {
@@ -984,8 +998,30 @@ const actions = {
     commit();
     toast('Datos importados');
   },
+  invite: () => {
+    if (!sync.cfg || !sync.code) return;
+    const code = inviteCode();
+    const url = `${location.origin}${location.pathname}#hogar=${code}`;
+    const text = `🛒 Únete a nuestra lista de la compra compartida:\n${url}\n\n`
+      + `Si tienes la app instalada en iPhone, ábrela, ve a Ajustes → «Unirme al hogar» y pega este código:\n${code}`;
+    shareText('Invitación a la lista de la compra', text);
+  },
+  'sync-retry': async () => {
+    await stopSync(false);
+    startSync('resume');
+  },
+  'sync-leave': async () => {
+    if (!confirm('¿Salir del hogar compartido? Tus datos se quedan en este móvil, pero dejarán de sincronizarse.')) return;
+    await stopSync(true);
+    toast('Has salido del hogar');
+  },
+  'join-merge': () => startJoin(true),
+  'join-clean': () => startJoin(false),
   reset: () => {
-    if (!confirm('¿Borrar TODOS los datos? Esta acción no se puede deshacer.')) return;
+    const msg = sync.status === 'on'
+      ? '¿Borrar TODOS los datos? Estás en un hogar compartido: se borrarán también para el resto de personas.'
+      : '¿Borrar TODOS los datos? Esta acción no se puede deshacer.';
+    if (!confirm(msg)) return;
     state = normalize(seed());
     ui.targetListId = QUICK_ID;
     ui.sheets = [];
@@ -997,6 +1033,19 @@ const actions = {
 
 /* ==================== Formularios ==================== */
 const forms = {
+  join(f) {
+    const inv = parseInvite(new FormData(f).get('invite'));
+    if (!inv) { alert('El código de invitación no es válido. Cópialo completo.'); return; }
+    ui.pendingInvite = inv;
+    openSheet({ type: 'joinChoice' });
+  },
+
+  'create-home': (f) => {
+    const cfg = parseFirebaseConfig(new FormData(f).get('cfg'));
+    if (!cfg) { alert('No encuentro apiKey, projectId y appId en lo que has pegado. Copia el bloque firebaseConfig completo.'); return; }
+    createHome(cfg);
+  },
+
   product(f) {
     const fd = new FormData(f);
     const name = String(fd.get('name') || '').trim();
@@ -1136,8 +1185,375 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && ui.shop) keepAwake();
 });
 
+/* ==================== Sincronización (Firebase) ==================== */
+const SYNC_KEY = 'listaCompra.sync';
+const SYNC_LAST_KEY = 'listaCompra.syncLast';
+const FB_URL = 'https://www.gstatic.com/firebasejs/10.12.2';
+const FB_FIELDS = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId', 'measurementId'];
+
+// last = último estado que ya se ha entregado a Firebase (en formato remoto).
+const sync = { cfg: null, code: '', status: 'off', error: '', fb: null, ref: null, unsub: null, last: null, pendingRender: false };
+
+function loadSyncSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null');
+    if (s && s.cfg && s.code) { sync.cfg = s.cfg; sync.code = s.code; }
+  } catch (e) { /* ignorar */ }
+}
+
+function saveSyncSettings() {
+  if (sync.cfg && sync.code) localStorage.setItem(SYNC_KEY, JSON.stringify({ cfg: sync.cfg, code: sync.code }));
+  else localStorage.removeItem(SYNC_KEY);
+}
+
+function setLast(r) {
+  sync.last = r;
+  try { localStorage.setItem(SYNC_LAST_KEY, JSON.stringify(r)); } catch (e) { /* ignorar */ }
+}
+
+function loadLast() {
+  try { return JSON.parse(localStorage.getItem(SYNC_LAST_KEY) || 'null'); } catch (e) { return null; }
+}
+
+// Acepta tanto el bloque JS de la consola de Firebase como JSON.
+function parseFirebaseConfig(text) {
+  const cfg = {};
+  const re = /([A-Za-z]+)["']?\s*:\s*["']([^"']+)["']/g;
+  let m;
+  while ((m = re.exec(String(text || '')))) if (FB_FIELDS.includes(m[1])) cfg[m[1]] = m[2];
+  return cfg.apiKey && cfg.projectId && cfg.appId ? cfg : null;
+}
+
+function newCode() {
+  const a = new Uint8Array(18);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => (b % 36).toString(36)).join('') + Date.now().toString(36);
+}
+
+const b64e = (s) => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64d = (s) => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return atob(s); };
+const inviteCode = () => b64e(JSON.stringify({ c: sync.cfg, h: sync.code }));
+
+function parseInvite(text) {
+  try {
+    let t = String(text || '').trim();
+    const i = t.indexOf('hogar=');
+    if (i >= 0) t = t.slice(i + 6);
+    t = decodeURIComponent(t.split(/[\s&]/)[0]);
+    const d = JSON.parse(b64d(t));
+    if (d && d.c && d.c.apiKey && d.c.projectId && typeof d.h === 'string' && d.h.length >= 20) return { cfg: d.c, code: d.h };
+  } catch (e) { /* inválido */ }
+  return null;
+}
+
+/* --- Formato remoto: mapas por id para poder actualizar cada cosa por separado --- */
+function toRemote(s) {
+  const r = { v: 1, supermarkets: {}, products: {}, lists: {}, checks: {} };
+  s.supermarkets.forEach((x, i) => { r.supermarkets[x.id] = { name: x.name, pos: i }; });
+  for (const p of s.products) { const o = Object.assign({}, p); delete o.id; r.products[p.id] = o; }
+  s.lists.forEach((l, i) => {
+    const o = Object.assign({}, l, { pos: i, items: {} });
+    delete o.id;
+    for (const it of l.items) o.items[it.productId] = it.qty;
+    r.lists[l.id] = o;
+  });
+  for (const [k, v] of Object.entries(s.checks)) if (Array.isArray(v) && v.length) r.checks[k] = v.slice();
+  return r;
+}
+
+function fromRemote(r) {
+  const m = (o) => (o && typeof o === 'object' ? o : {});
+  const byPos = (a, b) => ((a.pos || 0) - (b.pos || 0)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return normalize({
+    supermarkets: Object.entries(m(r.supermarkets)).map(([id, x]) => Object.assign({}, x, { id })).sort(byPos),
+    products: Object.entries(m(r.products)).map(([id, p]) => Object.assign({}, p, { id })),
+    lists: Object.entries(m(r.lists))
+      .map(([id, l]) => Object.assign({}, l, { id, items: Object.entries(m(l.items)).map(([productId, qty]) => ({ productId, qty })) }))
+      .sort((a, b) => ((a.id === QUICK_ID ? 0 : 1) - (b.id === QUICK_ID ? 0 : 1)) || byPos(a, b)),
+    checks: Object.assign({}, m(r.checks)),
+  });
+}
+
+function sortKeys(v) {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (v && typeof v === 'object') {
+    const o = {};
+    for (const k of Object.keys(v).sort()) o[k] = sortKeys(v[k]);
+    return o;
+  }
+  return v;
+}
+const same = (a, b) => JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
+
+// Cambios mínimos entre dos estados, para no pisar lo que haga otra persona a la vez.
+function buildUpdates(prev, next, F) {
+  const ups = [];
+  const put = (path, val) => ups.push(new F.FieldPath(...path), val);
+
+  for (const col of ['supermarkets', 'products']) {
+    const a = prev[col] || {}, b = next[col];
+    for (const id of Object.keys(b)) if (!a[id] || !same(a[id], b[id])) put([col, id], b[id]);
+    for (const id of Object.keys(a)) if (!b[id]) put([col, id], F.deleteField());
+  }
+
+  const la = prev.lists || {}, lb = next.lists;
+  for (const id of Object.keys(lb)) {
+    const a = la[id], b = lb[id];
+    if (!a) { put(['lists', id], b); continue; }
+    for (const f of Object.keys(b)) {
+      if (f === 'items') {
+        const ia = a.items || {}, ib = b.items;
+        for (const pid of Object.keys(ib)) if (ia[pid] !== ib[pid]) put(['lists', id, 'items', pid], ib[pid]);
+        for (const pid of Object.keys(ia)) if (!(pid in ib)) put(['lists', id, 'items', pid], F.deleteField());
+      } else if (!same(a[f], b[f])) {
+        put(['lists', id, f], b[f]);
+      }
+    }
+  }
+  for (const id of Object.keys(la)) if (!lb[id]) put(['lists', id], F.deleteField());
+
+  const ca = prev.checks || {}, cb = next.checks;
+  const keys = new Set(Object.keys(ca).concat(Object.keys(cb)));
+  for (const k of keys) {
+    const a = ca[k] || [], b = cb[k] || [];
+    const add = b.filter((x) => !a.includes(x));
+    const rem = a.filter((x) => !b.includes(x));
+    if (add.length && rem.length) put(['checks', k], b);
+    else if (add.length) put(['checks', k], F.arrayUnion(...add));
+    else if (rem.length) put(['checks', k], F.arrayRemove(...rem));
+  }
+  return ups;
+}
+
+async function loadFirebase(cfg) {
+  const appMod = await import(`${FB_URL}/firebase-app.js`);
+  const fs = await import(`${FB_URL}/firebase-firestore.js`);
+  const name = 'compra-' + cfg.projectId;
+  const app = appMod.getApps().find((a) => a.name === name) || appMod.initializeApp(cfg, name);
+  let db;
+  try {
+    db = fs.initializeFirestore(app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) });
+  } catch (e) {
+    db = fs.getFirestore(app);
+  }
+  return {
+    app, db, deleteApp: appMod.deleteApp, terminate: fs.terminate,
+    doc: fs.doc, getDoc: fs.getDoc, setDoc: fs.setDoc, updateDoc: fs.updateDoc, onSnapshot: fs.onSnapshot,
+    FieldPath: fs.FieldPath, deleteField: fs.deleteField, arrayUnion: fs.arrayUnion, arrayRemove: fs.arrayRemove,
+  };
+}
+
+function syncError(e, msg) {
+  console.warn(e);
+  const code = String((e && e.code) || '');
+  sync.status = 'error';
+  sync.error = msg
+    || (code.indexOf('permission-denied') >= 0 ? 'Permiso denegado. Revisa las reglas de Firestore (paso 3 de la guía).'
+      : code.indexOf('not-found') >= 0 ? 'Ese hogar no existe. Pide una invitación nueva.'
+        : code.indexOf('unavailable') >= 0 ? 'No hay conexión con Firebase.'
+          : 'Error: ' + ((e && e.message) || e));
+  if (sync.unsub) { sync.unsub(); sync.unsub = null; }
+  renderSyncUI();
+}
+
+async function startSync(mode, merge) {
+  sync.status = 'connecting';
+  sync.error = '';
+  renderSyncUI();
+  try {
+    if (!sync.fb) sync.fb = await loadFirebase(sync.cfg);
+    const F = sync.fb;
+    sync.ref = F.doc(F.db, 'hogares', sync.code);
+    if (mode === 'create') {
+      const r = toRemote(state);
+      await F.setDoc(sync.ref, r);
+      setLast(r);
+    } else if (mode === 'join') {
+      const snap = await F.getDoc(sync.ref);
+      if (!snap.exists()) throw { code: 'not-found' };
+      const local = state;
+      state = fromRemote(snap.data());
+      setLast(toRemote(state));
+      if (merge) mergeData(local);
+    } else {
+      sync.last = loadLast() || toRemote(state);
+    }
+  } catch (e) {
+    syncError(e);
+    return false;
+  }
+  sync.status = 'on';
+  save();
+  pushSync(); // envía lo que se cambió sin conexión
+  sync.unsub = sync.fb.onSnapshot(sync.ref, onRemote, (e) => syncError(e));
+  refresh();
+  return true;
+}
+
+async function stopSync(forget) {
+  if (sync.unsub) { sync.unsub(); sync.unsub = null; }
+  const fb = sync.fb;
+  sync.fb = null;
+  sync.ref = null;
+  sync.status = 'off';
+  sync.error = '';
+  if (fb) {
+    try { await fb.terminate(fb.db); await fb.deleteApp(fb.app); } catch (e) { /* ignorar */ }
+  }
+  if (forget) {
+    sync.cfg = null;
+    sync.code = '';
+    sync.last = null;
+    saveSyncSettings();
+    localStorage.removeItem(SYNC_LAST_KEY);
+  }
+  renderSyncUI();
+}
+
+function pushSync() {
+  if (sync.status !== 'on' || !sync.fb || !sync.ref || !sync.last) return;
+  const next = toRemote(state);
+  const ups = buildUpdates(sync.last, next, sync.fb);
+  setLast(next); // antes de enviar: el eco local de Firebase ya no cuenta como cambio
+  if (!ups.length) return;
+  sync.fb.updateDoc(sync.ref, ...ups).catch((e) => syncError(e));
+}
+
+function onRemote(snap) {
+  if (!snap.exists()) { syncError({ code: 'not-found' }); return; }
+  const incoming = fromRemote(snap.data());
+  const remote = toRemote(incoming);
+  if (sync.last && same(remote, sync.last)) return;
+  state = incoming;
+  setLast(remote);
+  save();
+  refreshFromRemote();
+}
+
+// No re-renderizar mientras se escribe en un campo o hay un formulario abierto.
+function refreshFromRemote() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') {
+    sync.pendingRender = true;
+    return;
+  }
+  sync.pendingRender = false;
+  renderView();
+  renderShop();
+  const top = ui.sheets[ui.sheets.length - 1];
+  if (!top || !/Form$/.test(top.type)) renderSheet();
+}
+
+document.addEventListener('focusout', () => {
+  if (!sync.pendingRender) return;
+  setTimeout(() => { if (sync.pendingRender) refreshFromRemote(); }, 100);
+});
+
+async function createHome(cfg) {
+  if (sync.cfg) await stopSync(true);
+  sync.cfg = cfg;
+  sync.code = newCode();
+  toast('Creando hogar…');
+  const ok = await startSync('create');
+  if (ok) {
+    saveSyncSettings();
+    toast('¡Hogar creado! Pulsa «Invitar» para compartirlo');
+  } else {
+    const msg = sync.error;
+    await stopSync(true);
+    alert('No se pudo crear el hogar.\n' + msg);
+  }
+}
+
+async function startJoin(merge) {
+  const inv = ui.pendingInvite;
+  ui.pendingInvite = null;
+  ui.sheets = [];
+  renderSheet();
+  if (!inv) return;
+  if (sync.cfg) await stopSync(true);
+  sync.cfg = inv.cfg;
+  sync.code = inv.code;
+  toast('Conectando…');
+  const ok = await startSync('join', merge);
+  if (ok) {
+    saveSyncSettings();
+    toast('¡Te has unido al hogar! 🎉');
+  } else {
+    const msg = sync.error;
+    await stopSync(true);
+    alert('No se pudo unir al hogar.\n' + msg);
+  }
+}
+
+function checkInviteInUrl() {
+  const h = location.hash;
+  if (h.indexOf('#hogar=') !== 0) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  const inv = parseInvite(h);
+  if (!inv) { toast('Invitación no válida'); return; }
+  if (sync.code === inv.code) { toast('Ya estás en este hogar'); return; }
+  ui.pendingInvite = inv;
+  openSheet({ type: 'joinChoice' });
+}
+
+function renderSyncDot() {
+  const dot = $('#syncDot');
+  if (!dot) return;
+  const icons = { on: '☁️', connecting: '⏳', error: '⚠️' };
+  dot.hidden = !sync.cfg || !icons[sync.status];
+  dot.textContent = icons[sync.status] || '';
+  dot.title = sync.status === 'error' ? sync.error : 'Hogar compartido';
+}
+
+function renderSyncUI() {
+  if (ui.tab === 'settings') renderView();
+  else renderSyncDot();
+}
+
+function syncSectionHTML() {
+  const title = '<h3 class="section">👨‍👩‍👧 Compartir en tiempo real</h3>';
+  if (!sync.cfg || !sync.code) {
+    return `${title}
+      <div class="card pad">
+        <p class="sub">Comparte listas y productos con otras personas: lo que cualquiera añada o tache aparece al momento en los demás móviles.</p>
+        <p><b>¿Te han invitado?</b></p>
+        <form data-form="join" class="form">
+          <textarea name="invite" rows="2" placeholder="Pega aquí el código o enlace de invitación" required></textarea>
+          <button class="btn primary block" type="submit">Unirme al hogar</button>
+        </form>
+        <p style="margin-top:18px"><b>¿Quieres crear un hogar nuevo?</b></p>
+        <p class="sub">Pega la configuración de tu proyecto de Firebase (ver guía).</p>
+        <form data-form="create-home" class="form">
+          <textarea name="cfg" rows="5" placeholder="const firebaseConfig = { apiKey: &quot;...&quot;, ... };" required></textarea>
+          <button class="btn block" type="submit">Crear hogar compartido</button>
+        </form>
+      </div>`;
+  }
+  const status = {
+    connecting: '🟡 Conectando…',
+    on: '🟢 Sincronizado',
+    error: '🔴 ' + esc(sync.error),
+    off: '⚪ Desconectado',
+  }[sync.status];
+  return `${title}
+    <div class="card pad">
+      <p>${status}</p>
+      <p class="sub">Proyecto: ${esc(sync.cfg.projectId)}</p>
+      <div class="btn-row wrap">
+        <button class="btn primary" data-action="invite">📨 Invitar</button>
+        ${sync.status === 'error' || sync.status === 'off' ? '<button class="btn" data-action="sync-retry">🔄 Reintentar</button>' : ''}
+        <button class="btn danger" data-action="sync-leave">Salir</button>
+      </div>
+      <p class="sub">Cualquiera que tenga la invitación puede ver y editar el hogar: compártela solo con quien quieras.</p>
+    </div>`;
+}
+
 /* ==================== Inicio ==================== */
+loadSyncSettings();
 renderView();
+if (sync.cfg) startSync('resume');
+checkInviteInUrl();
 
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   window.addEventListener('load', () => {
